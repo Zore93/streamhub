@@ -763,6 +763,23 @@ export default function Watch() {
  * page (/pro for PRO videos, /vip for VIP). The user can replay the
  * teaser freely but cannot scrub past it (we clamp currentTime).
  */
+const vttTime = (t) => {
+  const p = t.trim().replace(",", ".").split(":").map(Number);
+  return p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
+};
+function parseVtt(txt) {
+  const out = [];
+  (txt || "").replace(/\r/g, "").split(/\n\n+/).forEach((block) => {
+    const lines = block.split("\n");
+    const i = lines.findIndex((l) => l.includes("-->"));
+    if (i < 0) return;
+    const [a, b] = lines[i].split("-->");
+    const text = lines.slice(i + 1).join("\n").replace(/<[^>]+>/g, "").trim();
+    if (text) out.push({ start: vttTime(a), end: vttTime(b.trim().split(/\s+/)[0]), text });
+  });
+  return out;
+}
+
 function PreviewPlayer({ video, lockedTier }) {
   const vRef = React.useRef(null);
   const wrapRef = React.useRef(null);
@@ -772,6 +789,8 @@ function PreviewPlayer({ video, lockedTier }) {
   const [activeTrack, setActiveTrack] = React.useState("off");
   const [controlsVisible, setControlsVisible] = React.useState(true);
   const hideTimer = React.useRef(null);
+  const userPicked = React.useRef(false);
+  const [cues, setCues] = React.useState([]);
   const dur = Number(video.preview_duration) || 15;
   const subs = video.subtitles || [];
 
@@ -816,14 +835,7 @@ function PreviewPlayer({ video, lockedTier }) {
     setPlaying(true);
   };
 
-  const selectTrack = (id) => {
-    const el = vRef.current;
-    if (!el) return;
-    setActiveTrack(id);
-    for (let i = 0; i < el.textTracks.length; i++) {
-      el.textTracks[i].mode = (el.textTracks[i].id === id) ? "showing" : "disabled";
-    }
-  };
+  const selectTrack = (id) => { userPicked.current = true; setActiveTrack(id); };
 
   const fmt = (s) => {
     if (!s || !isFinite(s)) return "0:00";
@@ -846,23 +858,22 @@ function PreviewPlayer({ video, lockedTier }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing]);
 
-  // Force-enable the default subtitle once the video + tracks are ready.
+  // Load the selected VTT same-origin and render cues ourselves (no <track>/CORS).
   React.useEffect(() => {
-    const el = vRef.current;
-    if (!el || subs.length === 0) return;
-    const enable = () => {
-      try {
-        for (let i = 0; i < el.textTracks.length; i++) {
-          const trk = el.textTracks[i];
-          trk.mode = i === 0 ? "showing" : "disabled";
-          if (i === 0) setActiveTrack(trk.id || subs[0].id);
-        }
-      } catch { /* some browsers throw before metadata — harmless */ }
-    };
-    enable();
-    el.addEventListener("loadedmetadata", enable, { once: true });
-    return () => el.removeEventListener("loadedmetadata", enable);
-  }, [subs.length, video.preview_url]);
+    if (subs.length > 0 && activeTrack === "off" && !userPicked.current) setActiveTrack(subs[0].id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subs.length]);
+  React.useEffect(() => {
+    setCues([]);
+    if (activeTrack === "off") return;
+    let cancelled = false;
+    fetch(`${BACKEND_URL}/api/videos/${video.id}/subtitles/${activeTrack}/preview.vtt`)
+      .then((r) => (r.ok ? r.text() : ""))
+      .then((txt) => { if (!cancelled) setCues(parseVtt(txt)); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeTrack, video.id]);
+  const cueText = cues.filter((c) => time >= c.start && time <= c.end).map((c) => c.text).join("\n");
 
   const isVip = lockedTier === "vip";
 
@@ -885,19 +896,17 @@ function PreviewPlayer({ video, lockedTier }) {
         onEnded={onEnded}
         onContextMenu={(e) => e.preventDefault()}
         playsInline
-      >
-        {subs.map((s, i) => (
-          <track
-            key={s.id}
-            id={s.id}
-            kind="subtitles"
-            src={mediaUrl(s.url)}
-            srcLang={s.language || "und"}
-            label={s.label || `Track ${i + 1}`}
-            default={i === 0}
-          />
-        ))}
-      </video>
+      />
+      {cueText && !ended && (
+        <div
+          className={`absolute left-0 right-0 flex justify-center px-6 pointer-events-none z-10 transition-[bottom] duration-300 ${controlsVisible ? "bottom-20" : "bottom-6"}`}
+          data-testid="preview-subtitle-text"
+        >
+          <span className="bg-black/75 text-white text-base sm:text-lg md:text-xl leading-snug px-3 py-1 rounded whitespace-pre-line text-center max-w-3xl">
+            {cueText}
+          </span>
+        </div>
+      )}
 
       {/* Badge: shows during preview playback */}
       {!ended && (

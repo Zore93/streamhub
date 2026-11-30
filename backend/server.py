@@ -2550,6 +2550,35 @@ async def count_videos(
     return {"count": await db.videos.count_documents(filt)}
 
 
+@api.get("/videos/{video_id}/subtitles/{sub_id}/preview.vtt")
+async def preview_subtitle_vtt(video_id: str, sub_id: str):
+    """Same-origin VTT for the locked-content preview player (no CORS issues)."""
+    from fastapi.responses import PlainTextResponse
+    import httpx
+    v = await find_video_by_id_or_slug(video_id)
+    if not v:
+        raise HTTPException(404, "Not found")
+    sub = next((s for s in (v.get("subtitles") or []) if s.get("id") == sub_id), None)
+    if not sub:
+        raise HTTPException(404, "Subtitle not found")
+    url = sub.get("url") or ""
+    if url.startswith("http://") or url.startswith("https://"):
+        settings = await get_settings()
+        signed = await presign_get_url(url, settings, 120) or url
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
+            r = await c.get(signed)
+        if r.status_code != 200:
+            raise HTTPException(502, "Subtitle fetch failed")
+        text = r.content.decode("utf-8", errors="replace")
+    else:
+        p = (UPLOAD_DIR / url.lstrip("/")).resolve()
+        if not str(p).startswith(str(UPLOAD_DIR.resolve())) or not p.is_file():
+            raise HTTPException(404, "Subtitle file missing")
+        text = p.read_text(encoding="utf-8", errors="replace")
+    return PlainTextResponse(text, media_type="text/vtt; charset=utf-8",
+                             headers={"Cache-Control": "private, max-age=300"})
+
+
 @api.get("/videos/{video_id}")
 async def get_video(video_id: str, request: Request, user: Optional[dict] = Depends(current_user)):
     v = await find_video_by_id_or_slug(video_id)
