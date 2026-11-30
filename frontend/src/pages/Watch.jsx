@@ -1039,8 +1039,23 @@ function PreviewPlayer({ video, lockedTier }) {
               </Button>
             </Link>
           </div>
-          <div className="text-[11px] uppercase tracking-wider text-zinc-500 mt-5">
-            Previzualizare {dur}s · acces complet după abonare
+          <div
+            className={`mt-6 rounded-full p-[1.5px] shadow-lg animate-in fade-in zoom-in-95 duration-500 ${isVip ? "vip-gradient shadow-amber-500/30" : "pro-gradient shadow-rose-500/30"}`}
+            data-testid="preview-duration-note"
+          >
+            <div className="flex items-center gap-3 rounded-full bg-black/85 px-5 py-2.5">
+              <span className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-extrabold tracking-wide ${isVip ? "vip-gradient text-black" : "pro-gradient text-white"}`}>
+                <span className="relative flex h-2 w-2">
+                  <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 animate-ping" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-current" />
+                </span>
+                PREVIZUALIZARE {dur}s
+              </span>
+              <span className="flex items-center gap-1.5 text-base font-semibold text-white">
+                <Lock size={16} className={isVip ? "text-amber-400" : "text-rose-400"} />
+                Acces complet după abonare
+              </span>
+            </div>
           </div>
         </div>
       )}
