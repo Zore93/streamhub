@@ -264,10 +264,27 @@ def _sign_local(rel_path: str, exp: int) -> str:
     return hmac.new(JWT_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+def _public_base_url(request: Request) -> str:
+    """Return the public-facing base URL (scheme + host) the browser uses.
+
+    `request.base_url` reflects the internal pod URL
+    (e.g. `http://...preview.emergentcf.cloud`) which breaks when we send that
+    URL back to a browser loading the app over `https://` on the public domain
+    (mixed-content block on <track>/<video> sources). We honour the ingress
+    `X-Forwarded-Proto` / `X-Forwarded-Host` headers so the signed URL ends up
+    on the same origin the client is already using.
+    """
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    fwd_host  = (request.headers.get("x-forwarded-host")  or "").split(",")[0].strip()
+    host = fwd_host or request.headers.get("host") or request.url.netloc
+    scheme = fwd_proto or request.url.scheme or "https"
+    return f"{scheme}://{host}"
+
+
 def signed_local_url(request: Request, rel_path: str, ttl_seconds: int) -> str:
     exp = int(time.time()) + int(ttl_seconds)
     sig = _sign_local(rel_path, exp)
-    base = str(request.base_url).rstrip("/")
+    base = _public_base_url(request)
     safe_path = urllib.parse.quote(rel_path, safe="/")
     return f"{base}/api/secure-media/{safe_path}?exp={exp}&sig={sig}"
 

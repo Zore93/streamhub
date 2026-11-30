@@ -283,3 +283,8 @@ Build a full-stack video-sharing platform inspired by hentairosub.ro with:
   - Keeps the existing PREVIEW badge (top-left), paywall overlay (on `ended`), and "snap back" guard that clamps `currentTime` to the preview duration.
   - No `crossOrigin` attribute (would break `/api/media/` same-origin subtitles).
 - **Verified**: Screenshot shows CC icon in the bottom-right, dropdown opens upward with `Subtitles / Off / Eng (en) / Ro (ro)`, matches main-player styling.
+
+## Iteration 24b — Bugfix: signed media URLs used internal HTTP cluster host
+- **Symptom**: Preview CC button listed tracks correctly, but no cue text ever showed on the video. Diagnosis in the browser revealed `<track>` elements pointing at `http://stream-convert-hub-1.cluster-6.preview.emergentcf.cloud/api/secure-media/…vtt` while the page loaded over `https://…preview.emergentagent.com` → mixed-content block (`readyState=3`, `cues.length=0`). The same bug would affect every signed rendition/subtitle URL (locked previews, PRO/VIP users).
+- **Fix** (`/app/backend/server.py` `signed_local_url`): replaced `request.base_url` with a new `_public_base_url(request)` helper that honours `X-Forwarded-Proto` / `X-Forwarded-Host` (falls back to the request host + scheme). Signed URLs are now `https://<public-domain>/api/secure-media/…`, same origin as the page.
+- **Verified**: Re-ran the browser probe on a locked PRO video; `textTracks[0].cues.length === 1`, `activeCues = "Direct VTT test"`, cue is visibly rendered on the preview video.
