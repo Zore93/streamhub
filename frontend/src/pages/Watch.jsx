@@ -227,6 +227,24 @@ export default function Watch() {
     return () => clearInterval(timer);
   }, [id, video?.status, video?.renditions?.length, resolution]);
 
+  // Locked video whose teaser is being generated on the server → poll until ready.
+  useEffect(() => {
+    if (!video?.locked || video.preview_url || !video.preview_pending) return;
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries += 1;
+      try {
+        const { data: fresh } = await api.get(`/videos/${id}`);
+        if (fresh?.preview_url || !fresh?.preview_pending || tries > 24) {
+          clearInterval(timer);
+          setVideo((prev) => (prev ? { ...prev, ...fresh } : fresh));
+        }
+      } catch (_e) { /* ignore */ }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [id, video?.locked, video?.preview_url, video?.preview_pending]);
+
+
   const currentRendition = video?.renditions?.find((r) => r.resolution === resolution) || video?.renditions?.[0];
 
   // Watch party: open a dialog to pick public/private + guest name, then
@@ -342,6 +360,11 @@ export default function Watch() {
                   ? "Ai nevoie de un abonament VIP pentru a vedea acest episod."
                   : t("player.proLocked.body")}
               </p>
+              {video.preview_pending && (
+                <p className="text-xs text-zinc-500 mb-4 flex items-center gap-2" data-testid="preview-pending">
+                  <Loader2 size={14} className="animate-spin" /> Se pregătește preview-ul gratuit…
+                </p>
+              )}
               {isVipVideo ? (
                 <Link to="/vip" data-testid="upgrade-vip-btn">
                   <Button className="vip-gradient text-black font-bold border-0">

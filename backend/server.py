@@ -2550,6 +2550,49 @@ async def count_videos(
     return {"count": await db.videos.count_documents(filt)}
 
 
+_preview_jobs: set = set()
+
+
+async def _generate_missing_preview(v: dict):
+    """Lazily build the 15s/30s teaser for locked videos uploaded before previews existed."""
+    vid = v["id"]
+    try:
+        rends = sorted(v.get("renditions") or [], key=lambda r: r.get("height") or 0)
+        if not rends:
+            return
+        settings = await get_settings()
+        src = rends[0]["url"]
+        if src.startswith("http"):
+            src = await presign_get_url(src, settings, 900) or src
+        else:
+            src = str(UPLOAD_DIR / src.lstrip("/"))
+        is_xxx_short = bool(v.get("is_short")) and (v.get("shorts_category") or "xxx") == "xxx"
+        dur = 15 if is_xxx_short else 30
+        total = int(v.get("duration_sec") or 0)
+        if total > 0:
+            dur = max(5, min(dur, total - 1 or 5))
+        rel = f"videos/{vid}_preview{dur}.mp4"
+        path = UPLOAD_DIR / rel
+        if not await extract_preview_clip(src, str(path), dur):
+            logger.warning("lazy preview FAILED id=%s", vid)
+            return
+        final = rel
+        if wasabi_configured(settings):
+            up = await wasabi_upload(str(path), rel, settings, "video/mp4")
+            if up:
+                final = up
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+        await db.videos.update_one({"id": vid}, {"$set": {"preview_url": final, "preview_duration": dur}})
+        logger.info("lazy preview OK id=%s (%ds) → %s", vid, dur, final)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("lazy preview error id=%s: %s", vid, e)
+    finally:
+        _preview_jobs.discard(vid)
+
+
 @api.get("/videos/{video_id}/subtitles/{sub_id}/preview.vtt")
 async def preview_subtitle_vtt(video_id: str, sub_id: str):
     """Same-origin VTT for the locked-content preview player (no CORS issues)."""
@@ -2599,6 +2642,10 @@ async def get_video(video_id: str, request: Request, user: Optional[dict] = Depe
         if not allowed:
             v["locked"] = True
             v["locked_tier"] = tier  # "pro" | "vip" — tells frontend where to redirect
+            if not v.get("preview_url") and v.get("renditions") and v["id"] not in _preview_jobs:
+                _preview_jobs.add(v["id"])
+                asyncio.create_task(_generate_missing_preview(dict(v)))
+            v["preview_pending"] = not v.get("preview_url") and v["id"] in _preview_jobs
             # Keep preview_url (if present) and preview_duration so the client
             # can play the 15s/30s teaser before showing the paywall overlay.
             v["renditions"] = []
