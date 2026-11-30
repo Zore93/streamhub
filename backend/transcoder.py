@@ -656,3 +656,68 @@ async def extract_preview_clip(src_path: str, out_path: str, duration_sec: int =
     except Exception as e:  # noqa: BLE001
         logger.warning("preview re-encode exception: %s", e)
     return False
+
+
+def plan_trailer_segments(total_sec: float, target_sec: int) -> List[Dict]:
+    """Pick 5 (15s) / 6 (30s) random chronological segments spread across the video."""
+    import random
+    n = 5 if target_sec <= 15 else 6
+    seg = round(target_sec / n, 2)
+    lo, hi = total_sec * 0.05, total_sec * 0.92
+    bucket = (hi - lo) / n
+    out = []
+    for i in range(n):
+        b0 = lo + i * bucket
+        start = b0 + random.uniform(0, max(0.0, bucket - seg))
+        out.append({"start": round(start, 2), "dur": seg})
+    return out
+
+
+async def extract_trailer_clip(src_path: str, out_path: str, total_sec: float, target_sec: int) -> Optional[List[Dict]]:
+    """Build a trailer from random segments. Returns the segment map, or None on failure.
+    Falls back to the first `target_sec` seconds when the video is too short."""
+    if not total_sec or total_sec < target_sec * 3:
+        ok = await extract_preview_clip(src_path, out_path, target_sec)
+        return [{"start": 0, "dur": target_sec}] if ok else None
+    segs = plan_trailer_segments(total_sec, target_sec)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    async def _run(with_audio: bool) -> bool:
+        args = ["ffmpeg", "-y", "-nostdin"]
+        for s in segs:
+            args += ["-ss", str(s["start"]), "-t", str(s["dur"]), "-i", src_path]
+        parts, labels = [], ""
+        for i in range(len(segs)):
+            parts.append(f"[{i}:v:0]scale='min(1280,iw)':-2,setsar=1,fps=30,format=yuv420p[v{i}]")
+            labels += f"[v{i}]"
+            if with_audio:
+                parts.append(f"[{i}:a:0]aformat=sample_rates=44100:channel_layouts=stereo[a{i}]")
+                labels += f"[a{i}]"
+        a = 1 if with_audio else 0
+        parts.append(f"{labels}concat=n={len(segs)}:v=1:a={a}[v]" + ("[a]" if with_audio else ""))
+        args += ["-filter_complex", ";".join(parts), "-map", "[v]"]
+        if with_audio:
+            args += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
+        args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-movflags", "+faststart", str(out)]
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=240)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning("trailer ffmpeg TIMEOUT: %s", out.name)
+            return False
+        if proc.returncode == 0 and out.exists() and out.stat().st_size > 1024:
+            return True
+        logger.info("trailer ffmpeg failed (audio=%s): %s", with_audio, (err or b"")[-300:].decode(errors="replace"))
+        return False
+
+    if await _run(True) or await _run(False):
+        logger.info("trailer OK: %s (%d segments)", out.name, len(segs))
+        return segs
+    ok = await extract_preview_clip(src_path, out_path, target_sec)
+    return [{"start": 0, "dur": target_sec}] if ok else None

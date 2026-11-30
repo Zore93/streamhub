@@ -97,6 +97,7 @@ from transcoder import (
     RESOLUTIONS,
     extract_embedded_subtitles,
     extract_preview_clip,
+    extract_trailer_clip,
     filter_resolutions_all,
     filter_resolutions_for_source,
     generate_thumbnails,
@@ -621,10 +622,10 @@ async def process_video(video_id: str, src_path: str):
                 # If the source is shorter than the preview, cap at duration-1.
                 if duration > 0:
                     preview_dur = max(5, min(preview_dur, int(duration) - 1 or 5))
-                prev_rel = f"videos/{video_id}_preview{preview_dur}.mp4"
+                prev_rel = f"videos/{video_id}_trailer{preview_dur}.mp4"
                 prev_path = UPLOAD_DIR / prev_rel
-                prev_ok = await extract_preview_clip(src_path, str(prev_path), preview_dur)
-                if prev_ok:
+                prev_segs = await extract_trailer_clip(src_path, str(prev_path), duration, preview_dur)
+                if prev_segs:
                     prev_final_url = prev_rel
                     if use_wasabi:
                         up = await wasabi_upload(str(prev_path), prev_rel, settings, "video/mp4")
@@ -639,6 +640,8 @@ async def process_video(video_id: str, src_path: str):
                         {"$set": {
                             "preview_url": prev_final_url,
                             "preview_duration": preview_dur,
+                            "preview_segments": prev_segs,
+                            "preview_kind": "trailer",
                         }},
                     )
                     logger.info(
@@ -2571,9 +2574,10 @@ async def _generate_missing_preview(v: dict):
         total = int(v.get("duration_sec") or 0)
         if total > 0:
             dur = max(5, min(dur, total - 1 or 5))
-        rel = f"videos/{vid}_preview{dur}.mp4"
+        rel = f"videos/{vid}_trailer{dur}.mp4"
         path = UPLOAD_DIR / rel
-        if not await extract_preview_clip(src, str(path), dur):
+        segs = await extract_trailer_clip(src, str(path), total, dur)
+        if not segs:
             logger.warning("lazy preview FAILED id=%s", vid)
             return
         final = rel
@@ -2585,12 +2589,50 @@ async def _generate_missing_preview(v: dict):
                     os.remove(path)
                 except Exception:
                     pass
-        await db.videos.update_one({"id": vid}, {"$set": {"preview_url": final, "preview_duration": dur}})
+        await db.videos.update_one({"id": vid}, {"$set": {"preview_url": final, "preview_duration": dur,
+                                                         "preview_segments": segs, "preview_kind": "trailer"}})
         logger.info("lazy preview OK id=%s (%ds) → %s", vid, dur, final)
     except Exception as e:  # noqa: BLE001
         logger.warning("lazy preview error id=%s: %s", vid, e)
     finally:
         _preview_jobs.discard(vid)
+
+
+def _vtt_ts(t: str) -> float:
+    p = t.strip().replace(",", ".").split(":")
+    p = [float(x) for x in p]
+    return p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1]
+
+
+def _fmt_ts(x: float) -> str:
+    h, rem = divmod(max(0.0, x), 3600)
+    m, sec = divmod(rem, 60)
+    return f"{int(h):02d}:{int(m):02d}:{sec:06.3f}"
+
+
+def _remap_vtt_to_segments(text: str, segs: list) -> str:
+    """Keep only cues inside trailer segments, shifted to trailer time."""
+    cues = []
+    for block in re.split(r"\n\s*\n", text.replace("\r", "")):
+        lines = block.split("\n")
+        idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if idx is None:
+            continue
+        a, b = lines[idx].split("-->")
+        try:
+            cues.append((_vtt_ts(a), _vtt_ts(b.strip().split()[0]), "\n".join(lines[idx + 1:]).strip()))
+        except ValueError:
+            continue
+    out, offset = ["WEBVTT", ""], 0.0
+    for sg in segs:
+        s0, d = float(sg["start"]), float(sg["dur"])
+        for cs, ce, txt in cues:
+            if txt and ce > s0 and cs < s0 + d:
+                ns = offset + max(cs, s0) - s0
+                ne = offset + min(ce, s0 + d) - s0
+                out += [f"{_fmt_ts(ns)} --> {_fmt_ts(ne)}", txt, ""]
+        offset += d
+    return "\n".join(out)
 
 
 @api.get("/videos/{video_id}/subtitles/{sub_id}/preview.vtt")
@@ -2618,6 +2660,9 @@ async def preview_subtitle_vtt(video_id: str, sub_id: str):
         if not str(p).startswith(str(UPLOAD_DIR.resolve())) or not p.is_file():
             raise HTTPException(404, "Subtitle file missing")
         text = p.read_text(encoding="utf-8", errors="replace")
+    segs = v.get("preview_segments") or []
+    if segs:
+        text = _remap_vtt_to_segments(text, segs)
     return PlainTextResponse(text, media_type="text/vtt; charset=utf-8",
                              headers={"Cache-Control": "private, max-age=300"})
 
@@ -2642,7 +2687,7 @@ async def get_video(video_id: str, request: Request, user: Optional[dict] = Depe
         if not allowed:
             v["locked"] = True
             v["locked_tier"] = tier  # "pro" | "vip" — tells frontend where to redirect
-            if not v.get("preview_url") and v.get("renditions") and v["id"] not in _preview_jobs:
+            if v.get("preview_kind") != "trailer" and v.get("renditions") and v["id"] not in _preview_jobs:
                 _preview_jobs.add(v["id"])
                 asyncio.create_task(_generate_missing_preview(dict(v)))
             v["preview_pending"] = not v.get("preview_url") and v["id"] in _preview_jobs
